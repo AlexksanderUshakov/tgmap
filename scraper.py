@@ -1,19 +1,21 @@
 """Читает публичный канал через t.me/s/<канал>, достаёт адреса, геокодирует,
-считает км от Минска и пишет docs/points.json. Работает инкрементально."""
+считает км от Минска и пишет docs/points.json. Работает инкрементально.
+Обрабатывает только последние 100 сообщений с адресами."""
 import json, math, os, re, time
 import requests
 from bs4 import BeautifulSoup
 
 CHANNEL = os.environ.get("CHANNEL", "your_channel")      # без @
-MAX_PAGES = int(os.environ.get("MAX_PAGES", "5"))         # ~20 постов на страницу; для первой полной выгрузки поставьте 100
-ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")   # необязательно: запасной разбор сложных постов
+MAX_PAGES = int(os.environ.get("MAX_PAGES", "5"))         # ~20 постов на страницу
+ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")   # необязательно
 LLM_MODEL = os.environ.get("LLM_MODEL", "claude-haiku-5-5")
 MINSK = (53.9006, 27.5590)
 UA = {"User-Agent": "tgmap-script/1.0 (personal project)"}
 
-STATE = "data/state.json"        # какие посты уже разобраны
-CACHE = "data/geocache.json"     # адрес -> координаты (в т.ч. промахи)
+STATE = "data/state.json"
+CACHE = "data/geocache.json"
 OUT = "docs/points.json"
+LAST_100_TXT = "data/last_100_addresses.txt"
 
 SETTLE = r"(?:г\.\s?п\.|аг\.|г\.|д\.|дер\.|пос\.|п\.|х\.)\s?[А-ЯЁ][А-Яа-яё\-]+(?:\s[А-ЯЁ][а-яё\-]+)?"
 STREET = r"(?:ул\.|улица|пер\.|пр-т|просп\.|пл\.)\s?[А-ЯЁ][А-Яа-яё\-]+(?:\s[А-ЯЁ][А-Яа-яё\-]+)?,?\s?\d+[а-яА-Я]?(?:/\d+)?"
@@ -30,6 +32,7 @@ def load(path, default):
 
 
 def save(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
 
@@ -48,14 +51,13 @@ def extract_regex(text):
             addr = m.group("place")
             if m.group("street"):
                 addr += ", " + m.group("street")
-            addr = re.sub(r"^г\.\s?(?=Минск)", "", addr)  # «г. Минск» == «Минск»
+            addr = re.sub(r"^г\.\s?(?=Минск)", "", addr)
             if addr not in found:
                 found.append(addr)
     return found
 
 
 def extract_llm(text):
-    """Вызывается только если регулярки ничего не нашли и задан ключ."""
     if not ANTHROPIC_KEY:
         return []
     try:
@@ -100,7 +102,7 @@ def fetch_posts(known_ids):
                 posts.append({"id": pid, "text": "", "date": ""})
         before = min(int(m["data-post"].split("/")[1]) for m in msgs)
         if new_on_page == 0 or before <= 1:
-            break  # дошли до уже обработанного
+            break
         time.sleep(1)
     return posts
 
@@ -108,7 +110,7 @@ def fetch_posts(known_ids):
 def geocode(addr, cache):
     if addr in cache:
         return cache[addr]
-    time.sleep(1.1)  # лимит Nominatim: 1 запрос/сек
+    time.sleep(1.1)
     try:
         r = requests.get("https://nominatim.openstreetmap.org/search", headers=UA, timeout=30,
                          params={"q": addr + ", Беларусь", "format": "json", "limit": 1, "countrycodes": "by"})
@@ -116,7 +118,7 @@ def geocode(addr, cache):
         res = [float(j[0]["lat"]), float(j[0]["lon"])] if j else None
     except Exception as e:
         print("geocode error:", addr, e)
-        return None  # не кэшируем сетевые ошибки
+        return None
     cache[addr] = res
     return res
 
@@ -129,20 +131,45 @@ def main():
 
     posts = fetch_posts(done)
     print(f"новых постов: {len(posts)}")
-    for p in sorted(posts, key=lambda x: x["id"]):
+
+    posts_with_addr = []
+    for p in posts:
         addrs = extract_regex(p["text"]) if p["text"] else []
         if not addrs and len(p["text"]) > 20:
             addrs = extract_llm(p["text"])
+        if addrs:
+            posts_with_addr.append((p, addrs))
+
+    posts_with_addr.sort(key=lambda x: x[0]["id"])
+    last_100 = posts_with_addr[-100:]
+
+    not_found = 0
+    processed_ids = set()
+
+    for p, addrs in last_100:
         for a in addrs:
             ll = geocode(a, cache)
             if not ll:
-                print("не найден:", a)
+                not_found += 1
                 continue
             points.append({"post": p["id"], "addr": a, "lat": ll[0], "lon": ll[1],
                            "km": round(km(MINSK, ll)), "date": p["date"],
                            "url": f"https://t.me/{CHANNEL}/{p['id']}",
                            "snippet": p["text"][:140]})
-        done.add(str(p["id"]))
+        processed_ids.add(str(p["id"]))
+
+    done.update(processed_ids)
+
+    suggestion = "\n".join(
+        (p["text"] or "").strip().replace("\n", " ")
+        for p, _ in last_100
+    )
+    with open(LAST_100_TXT, "w", encoding="utf-8") as f:
+        f.write(suggestion)
+
+    print(f"обработано постов с адресами (последние 100): {len(last_100)}")
+    print(f"не найдено адресов: {not_found}")
+    print(f"предложение сохранено в {LAST_100_TXT}")
 
     save(OUT, points)
     save(CACHE, cache)
