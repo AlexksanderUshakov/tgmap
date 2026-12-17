@@ -8,6 +8,7 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -18,6 +19,11 @@ jobs:
           CHANNEL: ${{ vars.CHANNEL }}
           MAX_PAGES: ${{ vars.MAX_PAGES }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      - name: Upload last 100 addresses
+        uses: actions/upload-artifact@v4
+        with:
+          name: last-100-addresses
+          path: data/last_100_addresses.txt
       - name: Commit changes
         run: |
           git config user.name "bot"; git config user.email "bot@users.noreply.github.com"
