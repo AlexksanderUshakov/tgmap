@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Карта домов</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#2e7d32">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Карта домов">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  html, body, #map { height: 100%; margin: 0; }
+  body { font: 13px/1.4 system-ui, sans-serif; }
+  #panels { position: absolute; z-index: 1000; top: 10px; right: 10px; width: 210px; display: flex; flex-direction: column; gap: 8px; }
+  .box { background: #fff; color: #222; padding: 7px 10px; border-radius: 6px; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 3px; }
+  .big { font-size: 15px; font-weight: 600; }
+  .muted { color: #666; font-size: 12px; }
+  button.mini { font: inherit; font-size: 12px; padding: 3px 8px; margin: 4px 4px 0 0; border: 1px solid #bbb; border-radius: 5px; background: #f6f6f6; cursor: pointer; }
+  table.st { border-collapse: collapse; width: 100%; font-size: 12px; }
+  table.st th { text-align: left; padding: 4px 0 2px; color: #555; font-weight: 600; border-bottom: 1px solid #ddd; }
+  table.st td { padding: 2px 4px; cursor: pointer; }
+  table.st td.n { text-align: right; width: 32px; font-variant-numeric: tabular-nums; }
+  table.st tr.row:hover td { background: #eef5ee; }
+  table.st tr.on td { background: #cfe8cf; font-weight: 600; }
+  #statsbox summary { cursor: pointer; font-weight: 600; }
+  #statsbox .scroll { max-height: 42vh; overflow-y: auto; }
+  #toast { position: absolute; z-index: 1100; left: 50%; bottom: 24px; transform: translateX(-50%); background: #2e7d32; color: #fff;
+           padding: 9px 16px; border-radius: 20px; box-shadow: 0 2px 8px rgba(0,0,0,.4); display: none; cursor: pointer; }
+  .ph { display: flex; gap: 4px; overflow-x: auto; max-width: 240px; margin-bottom: 4px; }
+  .ph img { height: 140px; border-radius: 4px; flex: none; background: #eee; }
+  .new { background: #2e7d32; color: #fff; border-radius: 4px; padding: 0 5px; font-size: 11px; }
+  @media (max-width: 520px) { #panels { width: 170px; top: 6px; right: 6px; } #statsbox .scroll { max-height: 30vh; } }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panels">
+  <div id="info" class="box">
+    <div class="big">Объявлений: <span id="cnt">…</span></div>
+    <div class="muted" id="shown"></div>
+    <div class="muted" id="upd">Загрузка…</div>
+    <div class="muted" style="margin-top:3px">
+      <span class="dot" style="background:#2e9e44"></span>&lt;50 км
+      <span class="dot" style="background:#e8890c"></span>&lt;150
+      <span class="dot" style="background:#2a6fdb"></span>далее
+      <span class="dot" style="background:#888"></span>продан
+    </div>
+    <button class="mini" id="btnRefresh">⟳ Обновить</button><button class="mini" id="btnInstall" style="display:none">📲 Установить</button>
+    <div class="muted" id="iosHint" style="display:none;margin-top:4px">iPhone: «Поделиться» → «На экран Домой»</div>
+  </div>
+  <details id="statsbox" class="box" open>
+    <summary>Износ и стены</summary>
+    <div class="scroll"><table class="st" id="stats"></table></div>
+    <button class="mini" id="btnReset" style="display:none">Сбросить фильтр</button>
+  </details>
+</div>
+<div id="toast"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const MINSK = [53.9006, 27.5590];
+const POLL_MS = 30000;
+const map = L.map('map').setView(MINSK, 7);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 18, attribution: '© OpenStreetMap'}).addTo(map);
+L.circleMarker(MINSK, {radius: 9, color: '#c00', fillOpacity: 1}).addTo(map).bindPopup('Минск');
+const layer = L.layerGroup().addTo(map);
+
+const color = km => km < 50 ? '#2e9e44' : km < 150 ? '#e8890c' : '#2a6fdb';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// ---------- данные и фильтры ----------
+let pts = [], updated = '', signature = '', openId = null, rendering = false;
+let sessionNew = new Set();
+const filters = {wear: new Set(), wall: new Set()};
+const WEAR = [['до 50 %', w => w < 50], ['50–64 %', w => w >= 50 && w < 65], ['65–79 %', w => w >= 65 && w < 80], ['80 % и выше', w => w >= 80]];
+const NOWEAR = 'не указан';
+const wearOf = p => p.wear == null ? NOWEAR : (WEAR.find(b => b[1](p.wear)) || [NOWEAR])[0];
+const wallsOf = p => p.walls ? p.walls.split(',').map(x => x.trim()).filter(Boolean).map(x => x[0].toUpperCase() + x.slice(1).toLowerCase()) : ['не указан'];
+const passes = p => (!filters.wear.size || filters.wear.has(wearOf(p))) &&
+                    (!filters.wall.size || wallsOf(p).some(w => filters.wall.has(w)));
+
+function renderStats() {
+  const wear = new Map(), wall = new Map();
+  pts.forEach(p => { wear.set(wearOf(p), (wear.get(wearOf(p)) || 0) + 1); wallsOf(p).forEach(w => wall.set(w, (wall.get(w) || 0) + 1)); });
+  const rows = (title, kind, entries) => `<tr><th colspan="2">${title}</th></tr>` + entries.map(([k, n]) =>
+    `<tr class="row ${filters[kind].has(k) ? 'on' : ''}" data-kind="${kind}" data-key="${esc(k)}"><td>${esc(k)}</td><td class="n">${n}</td></tr>`).join('');
+  const wearOrder = [...WEAR.map(b => b[0]), NOWEAR].filter(k => wear.has(k)).map(k => [k, wear.get(k)]);
+  const wallSorted = [...wall.entries()].sort((a, b) => b[1] - a[1]);
+  document.getElementById('stats').innerHTML = rows('Износ дома', 'wear', wearOrder) + rows('Материал стен', 'wall', wallSorted);
+  document.getElementById('btnReset').style.display = (filters.wear.size || filters.wall.size) ? '' : 'none';
+}
+
+function popupHtml(p) {
+  const photos = (p.photos || []).map(src => `<a href="${esc(src)}" target="_blank"><img src="${esc(src)}" loading="lazy" onerror="this.remove()"></a>`).join('');
+  const lines = [
+    `<b>${esc(p.kind || 'Объект')}${p.obj_id ? ' ID#' + esc(p.obj_id) : ''}</b>${p.sold ? ' — <b>ПРОДАН</b>' : ''}${sessionNew.has(p.post) ? ' <span class="new">НОВОЕ</span>' : ''}`,
+    esc(p.addr), `<span class="muted">${esc(p.region)}</span>`,
+    `${p.km} км от Минска${p.level === 3 ? ' <i>(приблизительно, по району)</i>' : ''}`,
+    p.wear != null ? `Износ: ${esc(p.wear)} %` : '', p.walls ? `Стены: ${esc(p.walls)}` : '',
+    p.area ? `Площадь: ${esc(p.area)} м²` : '', p.land ? `Участок: ${esc(p.land)} га` : '',
+    p.price ? `Цена: ${esc(p.price)} BYN` : '', p.auction ? `Торги: ${esc(p.auction)}` : '',
+    `<a href="${esc(p.url)}" target="_blank">пост в Telegram</a>`
+  ].filter(Boolean).join('<br>');
+  return (photos ? `<div class="ph">${photos}</div>` : '') + lines;
+}
+
+function render() {
+  rendering = true;
+  layer.clearLayers();
+  const shown = pts.filter(passes);
+  let reopen = null;
+  shown.forEach(p => {
+    const isNew = sessionNew.has(p.post);
+    const c = p.sold ? '#888' : color(p.km);
+    const mk = L.circleMarker([p.lat, p.lon], {radius: isNew ? 10 : 7, color: isNew ? '#000' : c, weight: isNew ? 3 : 2,
+                              fillColor: c, fillOpacity: p.level === 3 ? 0.1 : 0.85})
+      .bindPopup(() => popupHtml(p), {maxWidth: 260, minWidth: 200}).bindTooltip(p.km + ' км').addTo(layer);
+    mk.on('popupopen', () => { if (!rendering) openId = p.post; });
+    mk.on('popupclose', () => { if (!rendering) openId = null; });
+    if (p.post === openId) reopen = mk;
+  });
+  rendering = false;
+  if (reopen) reopen.openPopup();
+  document.getElementById('cnt').textContent = pts.length;
+  document.getElementById('shown').textContent = shown.length !== pts.length ? `показано: ${shown.length}` : '';
+  renderStats();
+}
+
+function updText() {
+  if (!updated) return;
+  const d = new Date(updated), min = Math.max(0, Math.round((Date.now() - d) / 60000));
+  const ago = min < 1 ? 'только что' : min < 60 ? `${min} мин назад` : min < 1440 ? `${Math.floor(min / 60)} ч назад` : `${Math.floor(min / 1440)} дн назад`;
+  document.getElementById('upd').textContent = `Новые данные: ${d.toLocaleString('ru-RU', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'})} (${ago})`;
+}
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.style.display = 'block';
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = 'none', 9000);
+}
+document.getElementById('toast').onclick = e => e.target.style.display = 'none';
+
+async function refresh(manual) {
+  try {
+    const r = await fetch('points.json?t=' + Date.now(), {cache: 'no-store'});
+    const raw = await r.json();
+    const list = Array.isArray(raw) ? raw : raw.points;
+    const sig = JSON.stringify(list);
+    updated = Array.isArray(raw) ? '' : raw.updated;
+    updText();
+    if (sig === signature) { if (manual) toast('Новых объявлений нет'); return; }
+    const first = signature === '';
+    const before = new Set(pts.map(p => p.post));
+    pts = list; signature = sig;
+
+    let seen = null;
+    try { seen = JSON.parse(localStorage.getItem('tgmap_seen') || 'null'); } catch (e) {}
+    const fresh = pts.filter(p => first ? (seen && !seen.includes(p.post)) : !before.has(p.post)).map(p => p.post);
+    fresh.forEach(id => sessionNew.add(id));
+    try { localStorage.setItem('tgmap_seen', JSON.stringify(pts.map(p => p.post))); } catch (e) {}
+    render();
+    if (fresh.length) toast(`🆕 Новых объявлений: ${fresh.length}`);
+  } catch (e) {
+    document.getElementById('upd').textContent = 'Нет связи с данными';
+  }
+}
+
+document.getElementById('stats').addEventListener('click', e => {
+  const tr = e.target.closest('tr.row'); if (!tr) return;
+  const set = filters[tr.dataset.kind], k = tr.dataset.key;
+  set.has(k) ? set.delete(k) : set.add(k);
+  render();
+});
+document.getElementById('btnReset').onclick = () => { filters.wear.clear(); filters.wall.clear(); render(); };
+document.getElementById('btnRefresh').onclick = () => refresh(true);
+refresh();
+setInterval(refresh, POLL_MS);
+setInterval(updText, 30000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+
+// ---------- установка как приложение ----------
+let deferred = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferred = e; document.getElementById('btnInstall').style.display = ''; });
+document.getElementById('btnInstall').onclick = async () => { if (!deferred) return; deferred.prompt(); await deferred.userChoice; deferred = null; document.getElementById('btnInstall').style.display = 'none'; };
+if (/iphone|ipad/i.test(navigator.userAgent) && !navigator.standalone) document.getElementById('iosHint').style.display = '';
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body>
+</html>
